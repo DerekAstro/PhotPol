@@ -10,6 +10,7 @@ Tk event loop.
 from __future__ import annotations
 
 import json
+import math
 import os
 import queue
 import re
@@ -23,11 +24,13 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext
 from PIL import Image, ImageTk
+from photpol_frequency_units import DEFAULT_FREQUENCY_UNIT, FREQUENCY_SCALES, frequency_label
 
 APP_TITLE = "TESS Guided and Joint Analysis"
 DEFAULT_WINDOW_WIDTH = 1220
 DEFAULT_WINDOW_HEIGHT = 880
 SCRIPT_DIR = Path(__file__).resolve().parent
+FREQUENCY_INPUTS = {"fmin": "Fmin", "fmax": "Fmax", "guided_pol_fmin": "Guided POL fmin"}
 
 
 def _wheel_scroll_units(event) -> int:
@@ -220,8 +223,12 @@ The same selected TESS weights are used consistently for frequency discovery,
 local refinement, prewhitening, local-SNR calculations, and final sinusoidal
 fits in both guided and joint modes.
 
-TESS-only frequency limit
--------------------------
+Frequency settings
+------------------
+Frequency units
+  Choose c/d, mHz, or µHz. Changing units converts the entered frequency
+  limits and sets how frequencies appear in the new plots and results.
+
 Cap Fmax to TESS Nyquist
   When enabled, the effective maximum TESS search frequency is the smaller of
   the GUI Fmax value and the TESS Nyquist frequency for the current dataset.
@@ -280,8 +287,9 @@ TOOLTIPS = {
     "show_inline": "Inline plots / interactively. Usually best left off in GUI mode.",
     "verbose": "General verbosity level printed by the guided-analysis script.",
     "lsq_verbose": "least_squares verbosity level for the global fits.",
-    "fmin": "Minimum frequency in cycles/day.",
-    "fmax": "Maximum frequency in cycles/day.",
+    "frequency_unit": "Units for frequency inputs, plots, and peak results. Changing units converts the current limits.",
+    "fmin": "Minimum frequency in the selected units.",
+    "fmax": "Maximum frequency in the selected units.",
     "tess_cap_fmax_to_nyquist": "When enabled, use the smaller of the GUI Fmax value and the TESS Nyquist frequency for the current dataset. This is the default and is especially useful in batch mode.",
     "uncertainty_mode": "Final guided-analysis fit uncertainties: none, formal covariance (default), or block-bootstrap plus formal.",
     "uncertainty_boot_n": "Number of full frequency/amplitude refits in bootstrap mode; default 200.",
@@ -289,7 +297,7 @@ TOOLTIPS = {
     "tess_weight_mode": "TESS cadence weighting: none gives equal weights; formal uses normalized flux errors; sector_rescaled additionally matches each sector's median error to its robust first-difference scatter.",
     "tess_error_floor_frac": "Lower uncertainty floor as a fraction of the median error within each sector/group. A value of 0.25 limits any cadence to at most 16 times the median inverse-variance weight.",
     "tess_grid_mode": "Use the full baseline or the longest contiguous chunk to set the TESS discovery grid.",
-    "tess_snr_stop": "Stop the sequential TESS search when the local SNR drops below this value.",
+    "tess_snr_stop": "Minimum local SNR of a refined TESS peak. The search checks other candidates when a peak fails this cut.",
     "max_tess_modes": "Maximum number of sequential TESS modes to extract before the global fit.",
     "pol_snr_stop": "Guided polarimetry detections must reach at least this local SNR.",
     "max_pol_modes": "Maximum number of guided polarimetry modes to test / keep.",
@@ -500,6 +508,12 @@ class GuidedAnalysisGUI(tk.Tk):
         self.lsq_verbose = tk.IntVar(value=0)
 
         # main analysis controls
+        self.frequency_unit = tk.StringVar(value=DEFAULT_FREQUENCY_UNIT)
+        self._active_frequency_unit = DEFAULT_FREQUENCY_UNIT
+        self.frequency_input_labels = {
+            key: tk.StringVar(value=f"{label} [{DEFAULT_FREQUENCY_UNIT}]")
+            for key, label in FREQUENCY_INPUTS.items()
+        }
         self.fmin = tk.DoubleVar(value=0.01)
         self.fmax = tk.DoubleVar(value=50.0)
         self.tess_cap_fmax_to_nyquist = tk.BooleanVar(value=True)
@@ -702,7 +716,8 @@ class GuidedAnalysisGUI(tk.Tk):
         self.bind_all("<Button-5>", self._on_app_mousewheel)
 
     def _entry(self, parent, label, variable, row, col, browse=None, tooltip_key=None, filetypes=None):
-        lab = ttk.Label(parent, text=label)
+        label_option = {"textvariable": label} if isinstance(label, tk.StringVar) else {"text": label}
+        lab = ttk.Label(parent, **label_option)
         lab.grid(row=row, column=col, sticky="w", padx=6, pady=4)
         if tooltip_key:
             self._tooltip(lab, tooltip_key)
@@ -758,13 +773,16 @@ class GuidedAnalysisGUI(tk.Tk):
         root = sf.inner
         root.columnconfigure(0, weight=1)
 
-        basic = ttk.LabelFrame(root, text="Basic analysis")
+        basic = ttk.LabelFrame(root, text="Analysis track and frequency range")
         basic.grid(row=0, column=0, sticky="ew", padx=8, pady=6)
         for c in range(4):
             basic.columnconfigure(c, weight=1)
         self._combo(basic, "Analysis track", self.analysis_mode, ["guided_analysis", "joint_search"], 0, 0, tooltip_key="analysis_mode")
-        self._entry(basic, "Fmin [c/d]", self.fmin, 1, 0, tooltip_key="fmin")
-        self._entry(basic, "Fmax [c/d]", self.fmax, 1, 2, tooltip_key="fmax")
+        self._combo(basic, "Frequency units", self.frequency_unit, tuple(FREQUENCY_SCALES), 0, 2, tooltip_key="frequency_unit")
+        self._entry(basic, self.frequency_input_labels["fmin"], self.fmin, 1, 0, tooltip_key="fmin")
+        self._entry(basic, self.frequency_input_labels["fmax"], self.fmax, 1, 2, tooltip_key="fmax")
+        self._check(basic, "Cap Fmax to TESS Nyquist", self.tess_cap_fmax_to_nyquist, 2, 0,
+                    tooltip_key="tess_cap_fmax_to_nyquist", command=self._update_run_plan_preview, colspan=2)
 
         scripts = ttk.LabelFrame(root, text="Script paths / mode")
         scripts.grid(row=1, column=0, sticky="ew", padx=8, pady=6)
@@ -773,7 +791,6 @@ class GuidedAnalysisGUI(tk.Tk):
         self._entry(scripts, "Guided-analysis script", self.guided_script, 0, 0, browse="file", tooltip_key="guided_script", filetypes=[("Python files", "*.py"), ("All files", "*.*")])
         self._entry(scripts, "Joint-search script", self.joint_script, 1, 0, browse="file", tooltip_key="joint_script", filetypes=[("Python files", "*.py"), ("All files", "*.*")])
         self._entry(scripts, "SPOC converter script", self.converter_script, 2, 0, browse="file", tooltip_key="converter_script", filetypes=[("Python files", "*.py"), ("All files", "*.*")])
-        self._combo(scripts, "Analysis mode", self.analysis_mode, ["guided_analysis", "joint_search"], 3, 0, tooltip_key="analysis_mode")
 
         pol = ttk.LabelFrame(root, text="Polarimetry")
         pol.grid(row=2, column=0, sticky="ew", padx=8, pady=6)
@@ -858,15 +875,12 @@ class GuidedAnalysisGUI(tk.Tk):
         main.grid(row=6, column=0, sticky="ew", padx=8, pady=6)
         for c in range(4):
             main.columnconfigure(c, weight=1)
-        self._entry(main, "Fmin [c/d]", self.fmin, 0, 0, tooltip_key="fmin")
-        self._entry(main, "Fmax [c/d]", self.fmax, 0, 2, tooltip_key="fmax")
-        self._check(main, "Cap Fmax to TESS Nyquist", self.tess_cap_fmax_to_nyquist, 1, 2, tooltip_key="tess_cap_fmax_to_nyquist", command=self._update_run_plan_preview, colspan=2)
         self._combo(main, "TESS grid mode", self.tess_grid_mode, ["full_baseline", "longest_chunk"], 2, 0, tooltip_key="tess_grid_mode")
         self._entry(main, "TESS SNR stop", self.tess_snr_stop, 2, 2, tooltip_key="tess_snr_stop")
         self._spin(main, "Max TESS modes", self.max_tess_modes, 1, 999, 3, 0, tooltip_key="max_tess_modes")
         self._entry(main, "POL SNR stop", self.pol_snr_stop, 3, 2, tooltip_key="pol_snr_stop")
         self._spin(main, "Max POL modes", self.max_pol_modes, 1, 999, 4, 0, tooltip_key="max_pol_modes")
-        self._entry(main, "Guided POL fmin", self.guided_pol_fmin, 4, 2, tooltip_key="guided_pol_fmin")
+        self._entry(main, self.frequency_input_labels["guided_pol_fmin"], self.guided_pol_fmin, 4, 2, tooltip_key="guided_pol_fmin")
         self._entry(main, "Search window mult", self.search_window_mult, 5, 0, tooltip_key="search_window_mult")
         self._entry(main, "Noise KS", self.noise_ks, 5, 2, tooltip_key="noise_ks")
         self._spin(main, "Noise side bins", self.noise_bins, 1, 1000, 6, 0, tooltip_key="noise_bins")
@@ -957,7 +971,7 @@ class GuidedAnalysisGUI(tk.Tk):
             "guided": [main],
             "joint": [jointf],
         }
-        self.basic_only_frames = [basic, basic_output, basic_channels]
+        self.basic_only_frames = [basic_output, basic_channels]
         self.expert_only_frames = [scripts, outdisp, main, chans, extras, jointf]
         self.polarimetry_toggle_widgets = [
             getattr(self, "pol_csv_entry", None),
@@ -989,6 +1003,7 @@ class GuidedAnalysisGUI(tk.Tk):
             self.joint_scale_free_basis, self.joint_manual_w_tess, self.joint_manual_w_pol,
         ], self._update_run_plan_preview)
         self._trace_vars([self.ui_mode], self._update_ui_mode_state)
+        self._trace_vars([self.frequency_unit], self._update_frequency_unit)
         self._trace_vars([self.analysis_mode], self._update_analysis_mode_state)
         self._trace_vars([self.use_polarimetry], self._update_polarimetry_state)
         self._trace_vars([self.joint_weight_mode], self._update_joint_weight_mode_state)
@@ -1180,6 +1195,27 @@ class GuidedAnalysisGUI(tk.Tk):
     def _trace_vars(self, vars_list, callback):
         for v in vars_list:
             v.trace_add("write", lambda *_args, cb=callback: cb())
+
+    def _update_frequency_unit(self):
+        unit = self.frequency_unit.get()
+        previous = self._active_frequency_unit
+        if unit == previous:
+            return
+        if unit not in FREQUENCY_SCALES:
+            self.frequency_unit.set(previous)
+            return
+        self._active_frequency_unit = unit
+        ratio = FREQUENCY_SCALES[unit] / FREQUENCY_SCALES[previous]
+        for key, label in FREQUENCY_INPUTS.items():
+            self.frequency_input_labels[key].set(f"{label} [{unit}]")
+            field = getattr(self, key)
+            try:
+                value = field.get()
+            except tk.TclError:
+                # A partially typed field stays editable in the new unit.
+                continue
+            field.set(f"{value * ratio:.15g}")
+        self._update_run_plan_preview()
 
     def _set_state_recursive(self, widget, state: str):
         try:
@@ -1426,6 +1462,8 @@ class GuidedAnalysisGUI(tk.Tk):
             channels = []
         if use_polarimetry_active and not channels:
             raise ValueError("Select at least one polarimetric channel.")
+        frequency_unit = self.frequency_unit.get()
+        frequency_scale = FREQUENCY_SCALES[frequency_unit]
         cfg = {
             "guided_script": self.guided_script.get().strip(),
             "joint_script": self.joint_script.get().strip(),
@@ -1461,8 +1499,9 @@ class GuidedAnalysisGUI(tk.Tk):
             "show_plots_inline": bool(self.show_plots_inline.get()),
             "verbose": int(self.verbose.get()),
             "lsq_verbose": int(self.lsq_verbose.get()),
-            "fmin": float(self.fmin.get()),
-            "fmax": float(self.fmax.get()),
+            "frequency_unit": frequency_unit,
+            "fmin": self.fmin.get() / frequency_scale,
+            "fmax": self.fmax.get() / frequency_scale,
             "tess_cap_fmax_to_nyquist": bool(self.tess_cap_fmax_to_nyquist.get()),
             "tess_weight_mode": self.tess_weight_mode.get().strip(),
             "uncertainty_mode": self.uncertainty_mode.get().strip(),
@@ -1474,7 +1513,7 @@ class GuidedAnalysisGUI(tk.Tk):
             "max_tess_modes": int(self.max_tess_modes.get()),
             "pol_snr_stop": float(self.pol_snr_stop.get()),
             "max_pol_modes": int(self.max_pol_modes.get()),
-            "guided_pol_fmin": float(self.guided_pol_fmin.get()),
+            "guided_pol_fmin": self.guided_pol_fmin.get() / frequency_scale,
             "search_window_mult": float(self.search_window_mult.get()),
             "noise_ks": float(self.noise_ks.get()),
             "noise_bins": int(self.noise_bins.get()),
@@ -1536,6 +1575,8 @@ class GuidedAnalysisGUI(tk.Tk):
             raise ValueError("TESS error weighting must be none, formal, or sector_rescaled.")
         if cfg["pol_product"] not in {"nm", "resid_nm_pchip", "pw_resid_nm_pchip"}:
             raise ValueError("Polarimetry product must be nm, resid_nm_pchip, or pw_resid_nm_pchip.")
+        if not all(math.isfinite(cfg[key]) for key in FREQUENCY_INPUTS):
+            raise ValueError("Frequency limits must be finite.")
         if cfg["fmin"] <= 0 or cfg["fmax"] <= cfg["fmin"]:
             raise ValueError("Frequency limits must satisfy 0 < Fmin < Fmax.")
         if cfg["tess_error_floor_frac"] < 0:
@@ -1656,6 +1697,7 @@ class GuidedAnalysisGUI(tk.Tk):
                 ),
                 f"Output root: {cfg['outroot']}",
                 f"Target subdirectory: {cfg['output_target_subdir']}",
+                f"Frequency range: {frequency_label(cfg['fmin'], cfg['frequency_unit'])} to {frequency_label(cfg['fmax'], cfg['frequency_unit'])}",
                 f"Cap Fmax to Nyquist: {cfg['tess_cap_fmax_to_nyquist']}",
                 f"TESS weighting: {cfg['tess_weight_mode']} | error floor/median={cfg['tess_error_floor_frac']}",
             ])
@@ -1700,6 +1742,7 @@ from pathlib import Path
 import pandas as pd
 
 CFG = json.loads(r"""{cfg_json}""")
+sys.path.insert(0, {str(SCRIPT_DIR)!r})
 
 # Some managed or read-only installations do not provide a writable default
 # Matplotlib configuration directory.  Keep GUI-launched jobs self-contained.
@@ -1782,6 +1825,7 @@ def _apply_guided_common_settings(mod, *, outroot_override: Path | None = None, 
 
     mod.FMIN = float(CFG["fmin"])
     mod.FMAX = float(CFG["fmax"])
+    mod.FREQUENCY_UNIT = CFG.get("frequency_unit", "c/d")
     setattr(mod, "TESS_CAP_FMAX_TO_NYQUIST", bool(CFG.get("tess_cap_fmax_to_nyquist", True)))
     setattr(mod, "TESS_WEIGHT_MODE", CFG.get("tess_weight_mode", "sector_rescaled"))
     mod.UNCERTAINTY_MODE = CFG.get("uncertainty_mode", "formal")
@@ -1992,6 +2036,7 @@ elif CFG["analysis_mode"] == "joint_search":
     jmod.POL_PRODUCT = pol_product
     jmod.FMIN = float(CFG["fmin"])
     jmod.FMAX = float(CFG["fmax"])
+    jmod.FREQUENCY_UNIT = CFG.get("frequency_unit", "c/d")
     jmod.TESS_CAP_FMAX_TO_NYQUIST = bool(CFG.get("tess_cap_fmax_to_nyquist", True))
     jmod.K_CANDIDATES = int(CFG["joint_k_candidates"])
     jmod.TOP_N_RAW_TESS_CANDIDATES = int(CFG["joint_top_n_raw_tess"])
@@ -2387,7 +2432,7 @@ else:
             "spoc_cadence_policy", "spoc_combine_by_tic", "spoc_write_per_sector",
             "use_polarimetry", "pol_csv", "pol_product", "save_generated_frame",
             "generated_analysis_dir", "output_target_subdir", "outroot",
-            "show_plots_inline", "verbose", "lsq_verbose", "fmin", "fmax",
+            "show_plots_inline", "verbose", "lsq_verbose", "frequency_unit", "fmin", "fmax",
             "tess_cap_fmax_to_nyquist", "tess_weight_mode", "tess_error_floor_frac",
             "uncertainty_mode", "uncertainty_boot_n", "uncertainty_boot_block_days",
             "tess_grid_mode", "tess_snr_stop",
@@ -2410,7 +2455,11 @@ else:
         for k in keys:
             if hasattr(self, k):
                 try:
-                    out[k] = getattr(self, k).get()
+                    value = getattr(self, k).get()
+                    # Settings files have always used c/d for numeric frequencies.
+                    if k in FREQUENCY_INPUTS:
+                        value /= FREQUENCY_SCALES[self.frequency_unit.get()]
+                    out[k] = value
                 except Exception:
                     pass
         out["channel_q"] = self.channel_q.get()
@@ -2429,6 +2478,11 @@ else:
         if not path:
             return
         data = json.loads(Path(path).read_text(encoding="utf-8"))
+        unit = data.pop("frequency_unit", DEFAULT_FREQUENCY_UNIT)
+        if unit not in FREQUENCY_SCALES:
+            unit = DEFAULT_FREQUENCY_UNIT
+        self.frequency_unit.set(unit)
+        scale = FREQUENCY_SCALES[unit]
         for key, filename in {
             "guided_script": "tess_guided_analysis.py",
             "joint_script": "joint_search_option.py",
@@ -2439,7 +2493,7 @@ else:
         for key, value in data.items():
             if hasattr(self, key):
                 try:
-                    getattr(self, key).set(value)
+                    getattr(self, key).set(float(value) * scale if key in FREQUENCY_INPUTS else value)
                 except Exception:
                     pass
         self._update_tess_mode_state()

@@ -9,6 +9,13 @@ import importlib.util
 import matplotlib.pyplot as plt
 import sys
 
+from photpol_frequency_units import (
+    DEFAULT_FREQUENCY_UNIT,
+    add_frequency_columns,
+    format_frequency_axis,
+    frequency_label,
+)
+
 try:
     from polarimetry_quadrature import (
         fit_quadrature_multisin,
@@ -78,6 +85,8 @@ POL_PRODUCT = "resid_nm_pchip"  # 'nm' | 'resid_nm_pchip' | 'pw_resid_nm_pchip'
 # --- Frequency range (cycles/day) ---
 FMIN = 0.01
 FMAX = 50.0
+FREQUENCY_UNIT = DEFAULT_FREQUENCY_UNIT  # Output units for direct script runs.
+PEAK_FREQUENCY_COLUMNS = ("f_comb", "f_tess", "f_pol")
 TESS_CAP_FMAX_TO_NYQUIST = True
 
 # --- Two-stage search ---
@@ -1296,7 +1305,7 @@ def plot_phased_modes(mode_snapshots: list[dict], res: pd.DataFrame, outdir: Pat
         ax.set_xlim(0.0, 2.0)
         ax.set_xlabel("Phase")
         ax.set_ylabel(ylab_t)
-        ax.set_title(f"Mode {snap['n']} | TESS | f={ft:.6f} c/d | amp={snap['fit_tess']['amp']:.4g}")
+        ax.set_title(f"Mode {snap['n']} | TESS | f={frequency_label(ft, FREQUENCY_UNIT, '.9g')} | amp={snap['fit_tess']['amp']:.4g}")
 
         # Polarimetry panel
         ax = axes[i, 1]
@@ -1321,7 +1330,7 @@ def plot_phased_modes(mode_snapshots: list[dict], res: pd.DataFrame, outdir: Pat
         ax.set_xlim(0.0, 2.0)
         ax.set_xlabel("Phase")
         ax.set_ylabel(ylab_p)
-        ax.set_title(f"Mode {snap['n']} | {snap['pol_prefit'].name} | f={fp:.6f} c/d | amp={snap['fit_pol']['amp']:.4g}")
+        ax.set_title(f"Mode {snap['n']} | {snap['pol_prefit'].name} | f={frequency_label(fp, FREQUENCY_UNIT, '.9g')} | amp={snap['fit_pol']['amp']:.4g}")
 
     style_note = "isolated-mode baseline" if plot_style == "isolated_mode" else "prefit-residual baseline"
     fig.suptitle(f"{title_prefix}: phased top modes ({style_note})", y=1.01, fontsize=13)
@@ -1355,6 +1364,7 @@ def run_joint_extraction_one(
         json.dumps(
             {
                 "analysis_track": "joint",
+                "frequency_unit": FREQUENCY_UNIT,
                 "polarimetry_channel": str(pol0.name),
                 "polarimetry_periodogram_smoothing": smoothing_metadata,
                 "tess_spectrum_background": {
@@ -1398,7 +1408,7 @@ def run_joint_extraction_one(
     df_coarse = (1.0 / Tseg_max) / max(COARSE_OVERSAMPLE, 1e-6)
     freqs_coarse = make_frequency_grid(FMIN, FMAX, df_coarse)
     df_grid_run = float(np.nanmedian(np.diff(freqs_coarse))) if len(freqs_coarse) > 1 else np.nan
-    print(f"[{pol.name}] Tseg_tess={Tseg_tess:.3f} d | Tseg_pol={Tseg_pol:.3f} d | df_grid={df_grid_run:.6g} c/d")
+    print(f"[{pol.name}] Tseg_tess={Tseg_tess:.3f} d | Tseg_pol={Tseg_pol:.3f} d | df_grid={frequency_label(df_grid_run, FREQUENCY_UNIT)}")
 
     refine_factor_used = max(1, int(REFINE_FACTOR))
     if POL_SMOOTH_ENABLED:
@@ -1549,10 +1559,12 @@ def run_joint_extraction_one(
         tess = prewhiten(tess, model=fit_te["full_model"])
         pol  = prewhiten(pol,  model=fit_po["full_model"])
 
-        print(f"[{pol.name} iter {n}] f~{f_n:.6f} c/d | SNR tess={snr_te:.2f} pol={snr_po:.2f}")
+        print(f"[{pol.name} iter {n}] f~{frequency_label(f_n, FREQUENCY_UNIT, '.9g')} | SNR tess={snr_te:.2f} pol={snr_po:.2f}")
 
     res = pd.DataFrame(rows)
-    res.to_csv(outdir / "peaks_table.csv", index=False)
+    add_frequency_columns(res, FREQUENCY_UNIT, PEAK_FREQUENCY_COLUMNS).to_csv(
+        outdir / "peaks_table.csv", index=False,
+    )
 
     Pte_end = lomb_scargle_power(tess, freqs_coarse)
     Ppo_end = nuisance_periodogram(pol, freqs_coarse, baseline_matrix=make_pol_baseline_matrix(pol, pol_trend_cfg))
@@ -1658,7 +1670,7 @@ def run_joint_extraction_one(
         for i, f in enumerate(accepted, start=1):
             ax.axvline(f, lw=0.8, alpha=0.35, color="0.3")
             ax.text(f, y_top_p, str(i), rotation=90, va="top", ha="center", fontsize=8)
-    ax.set_xlabel("Frequency [cycles/day]")
+    format_frequency_axis(ax, FREQUENCY_UNIT)
     ax.set_ylabel(f"{pol0.name} norm. power + offset")
     ax.set_title(f"{pol0.name} power spectra")
     ax.legend(loc="best", fontsize=9)
@@ -1679,7 +1691,7 @@ def run_joint_extraction_one(
     fig = plt.figure(figsize=(11, 4))
     plt.plot(freqs_coarse, win_te, lw=0.9, label="tess window (norm)")
     plt.plot(freqs_coarse, win_po, lw=0.9, label=f"{pol0.name} window (norm)")
-    plt.xlabel("Frequency [cycles/day]")
+    format_frequency_axis(plt.gca(), FREQUENCY_UNIT)
     plt.ylabel("Window power (norm)")
     plt.title(f"Spectral windows: TESS + {pol0.name}")
     plt.legend(loc="best", fontsize=9)
@@ -1706,7 +1718,7 @@ def run_joint_extraction_one(
         for i, f in enumerate(accepted, start=1):
             plt.axvline(f, lw=0.8, alpha=0.35, color="0.3")
     plt.yscale("log")
-    plt.xlabel("Frequency [cycles/day]")
+    format_frequency_axis(plt.gca(), FREQUENCY_UNIT)
     plt.ylabel("Power (log scale)")
     plt.title(f"Power spectra (log scale): TESS + {pol0.name}")
     plt.legend(loc="best", fontsize=9)
@@ -1980,7 +1992,7 @@ def _plot_joint_quadrature_outputs(
             ha="center",
             fontsize=8,
         )
-    axes[1].set_xlabel("Frequency [cycles/day]")
+    format_frequency_axis(axes[1], FREQUENCY_UNIT)
     axes[1].set_ylabel(f"{pol0.name} normalized power + offset")
     axes[1].legend(loc="best", fontsize=9)
     fig.suptitle(
@@ -2033,7 +2045,7 @@ def _plot_joint_quadrature_outputs(
     for axis in axes:
         axis.set_yscale("log")
         axis.legend(loc="best", fontsize=9)
-    axes[1].set_xlabel("Frequency [cycles/day]")
+    format_frequency_axis(axes[1], FREQUENCY_UNIT)
     axes[0].set_ylabel("TESS power")
     axes[1].set_ylabel(f"{pol0.name} power")
     fig.suptitle(
@@ -2091,7 +2103,7 @@ def _plot_joint_quadrature_outputs(
         axes[panel, 0].plot(phase_grid, model_tess, color="0.0", lw=1.4)
         axes[panel, 0].set_title(
             f"Mode {index + 1} | TESS final simultaneous fit | "
-            f"f={frequency:.6f} c/d"
+            f"f={frequency_label(frequency, FREQUENCY_UNIT, '.9g')}"
         )
 
         amp_pol = float(row["amp_pol"])
@@ -2336,7 +2348,9 @@ def apply_joint_quadrature_refit(
                 state["pol_final_resid"], trend_cfg
             ),
         )
-        table.to_csv(Path(state["outdir"]) / "peaks_table.csv", index=False)
+        add_frequency_columns(table, FREQUENCY_UNIT, PEAK_FREQUENCY_COLUMNS).to_csv(
+            Path(state["outdir"]) / "peaks_table.csv", index=False,
+        )
         start_smoothed, _ = smooth_polarimetry_periodogram(
             state["freqs"],
             state["Ppo_start"],
@@ -2420,13 +2434,13 @@ def _run_joint_analysis_impl(channels: list[str] | tuple[str, ...]) -> dict[str,
     globals()["FMAX"] = float(effective_fmax)
     if np.isfinite(nyquist_cpd):
         print(
-            "Requested FMAX =", requested_fmax,
-            "| TESS Nyquist =", f"{nyquist_cpd:.6g}",
-            "| effective FMAX =", f"{effective_fmax:.6g}",
+            "Requested FMAX =", frequency_label(requested_fmax, FREQUENCY_UNIT),
+            "| TESS Nyquist =", frequency_label(nyquist_cpd, FREQUENCY_UNIT),
+            "| effective FMAX =", frequency_label(effective_fmax, FREQUENCY_UNIT),
             "| cap_to_nyquist =", TESS_CAP_FMAX_TO_NYQUIST,
         )
     else:
-        print("Requested FMAX =", requested_fmax, "| TESS Nyquist = unavailable")
+        print("Requested FMAX =", frequency_label(requested_fmax, FREQUENCY_UNIT), "| TESS Nyquist = unavailable")
     selected = [str(k).lower() for k in channels]
     invalid = [k for k in selected if k not in {"q", "u", "p"}]
     if invalid:
@@ -2474,7 +2488,7 @@ def _run_joint_analysis_impl(channels: list[str] | tuple[str, ...]) -> dict[str,
     if not quadrature_table.empty:
         quadrature_outdir = OUTROOT / "qu"
         quadrature_outdir.mkdir(parents=True, exist_ok=True)
-        quadrature_table.to_csv(
+        add_frequency_columns(quadrature_table, FREQUENCY_UNIT, ("frequency_cpd",)).to_csv(
             quadrature_outdir / "quadrature_peaks_table.csv", index=False
         )
         print(

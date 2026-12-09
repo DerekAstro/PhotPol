@@ -20,6 +20,13 @@ import re
 import importlib.util
 import sys
 
+from photpol_frequency_units import (
+    DEFAULT_FREQUENCY_UNIT,
+    add_frequency_columns,
+    format_frequency_axis,
+    frequency_label,
+)
+
 try:
     from IPython.display import display
 except Exception:
@@ -119,6 +126,11 @@ POL_PREWHITEN_MAX_SAMPLES = 100_000
 # --- Frequency range (cycles/day) ---
 FMIN = 0.01
 FMAX = 50.0
+FREQUENCY_UNIT = DEFAULT_FREQUENCY_UNIT  # Output units for direct script runs.
+PEAK_FREQUENCY_COLUMNS = (
+    "f", "f_local", "f_tess", "f_candidate_selection_max", "freq_offset",
+    "f_err", "boot_f_p16", "boot_f_p50", "boot_f_p84",
+)
 TESS_CAP_FMAX_TO_NYQUIST = True
 TESS_WEIGHT_MODE = "sector_rescaled"  # "none" | "formal" | "sector_rescaled"
 TESS_ERROR_FLOOR_FRAC = 0.25
@@ -127,7 +139,7 @@ TESS_SECTOR_SCALE_MIN = 0.10
 TESS_SECTOR_SCALE_MAX = 100.0
 
 # --- TESS-only extraction ---
-TESS_OVERSAMPLE = 1.0
+TESS_OVERSAMPLE = 5.0
 TESS_GRID_MODE = "full_baseline"   # "full_baseline" | "longest_chunk"
 MAX_TESS_MODES = 20
 TESS_SNR_STOP = 4.0
@@ -1492,6 +1504,11 @@ def trimmed_median(x: np.ndarray, trim_top_frac: float = 0.1) -> float:
     return float(np.nanmedian(x))
 
 
+def tess_noise_sidebands(T_noise: float, ks: float) -> tuple[float, float]:
+    res = 1.0 / max(float(T_noise), 1e-8)
+    return max(2.0 * KFIT, 2.0) * res, max(float(ks), 4.0) * res
+
+
 def tess_local_snr_grid(f_fit: float, T_noise: float, ks: float,
                         fmin: float | None = None, fmax: float | None = None,
                         max_points: int = POL_LOCAL_MAX_POINTS) -> tuple[np.ndarray, float, float]:
@@ -1506,8 +1523,7 @@ def tess_local_snr_grid(f_fit: float, T_noise: float, ks: float,
     fmax = FMAX if fmax is None else float(fmax)
     T_noise = max(float(T_noise), 1e-8)
     res = 1.0 / T_noise
-    guard_half = max(KFIT * (2.0 / T_noise), 2.0 * res)
-    side_half = max(float(ks) * res, 4.0 * res)
+    guard_half, side_half = tess_noise_sidebands(T_noise, ks)
     half_window = guard_half + side_half
     df_local = max(res / 5.0, 1e-8)
     freqs_local = make_local_frequency_grid(
@@ -1556,20 +1572,50 @@ def tess_local_snr_from_fit(ts: TimeSeries, f_fit: float, T_noise: float, ks: fl
     if not np.isfinite(power_local).any():
         return np.nan, np.nan
 
-    m_peak = np.isfinite(power_local) & (np.abs(freqs_local - f_fit) <= guard_half)
-    if np.any(m_peak):
-        p0 = float(np.nanmax(power_local[m_peak]))
-    else:
-        j = int(np.nanargmin(np.abs(freqs_local - f_fit)))
-        p0 = float(power_local[j])
-
     noise, _n_used = tess_local_noise_floor_from_local_periodogram(
         freqs_local, power_local, f_fit=f_fit, guard_half=guard_half,
         side_half=side_half, trim_top_frac=trim_top_frac
     )
+    # Use the fitted frequency itself. A neighbor inside the guard region
+    # can otherwise lend its power to an unrelated candidate.
+    p0 = float(lomb_scargle_power(ts, np.array([f_fit]))[0])
     W = float(p0 / noise) if (np.isfinite(noise) and noise > 0) else np.nan
     snr = float(np.sqrt(W)) if np.isfinite(W) and W > 0 else np.nan
     return snr, W
+
+
+def rank_tess_peaks(freqs: np.ndarray, power: np.ndarray, eligible: np.ndarray,
+                    T_noise: float, ks: float) -> list[tuple[int, float]]:
+    """Rank eligible local maxima by power relative to their own sidebands."""
+    finite_power = np.where(np.isfinite(power), power, -np.inf)
+    neighbors = np.pad(finite_power, 1, constant_values=-np.inf)
+    peaks = np.flatnonzero(
+        eligible & (finite_power > 0) &
+        (finite_power > neighbors[:-2]) & (finite_power >= neighbors[2:])
+    )
+    if peaks.size == 0:
+        return []
+
+    # A gapped light curve can have a very fine discovery grid relative to
+    # the noise window. Subsample the sidebands at about five points per
+    # noise resolution element, while keeping every peak on the full grid.
+    noise_step = 1.0 / (5.0 * max(float(T_noise), 1e-8))
+    grid_step = float(np.median(np.diff(freqs))) if len(freqs) > 1 else noise_step
+    stride = max(1, int(noise_step / grid_step))
+    noise_freqs, noise_power = freqs[::stride], power[::stride]
+    guard_half, side_half = tess_noise_sidebands(T_noise, ks)
+    half_window = guard_half + side_half
+    starts = np.searchsorted(noise_freqs, freqs[peaks] - half_window)
+    ends = np.searchsorted(noise_freqs, freqs[peaks] + half_window, side="right")
+
+    ranked = []
+    for j, lo, hi in zip(peaks, starts, ends):
+        noise, _ = tess_local_noise_floor_from_local_periodogram(
+            noise_freqs[lo:hi], noise_power[lo:hi], freqs[j], guard_half, side_half
+        )
+        if np.isfinite(noise) and noise > 0:
+            ranked.append((int(j), float(np.sqrt(power[j] / noise))))
+    return sorted(ranked, key=lambda peak: peak[1], reverse=True)
 
 
 
@@ -1823,7 +1869,7 @@ def fit_global_multisin(ts: TimeSeries, seed_freqs: np.ndarray, baseline_matrix:
         X = design_matrix_multi(ts.t, freqs_now, baseline_matrix)
         return weighted_linear_solve(ts.y, X, w)
 
-    vprint(1, f"[{ts.name}] starting global multisin fit | npts={len(ts.t)} | nmodes={seed_freqs.size} | baseline_cols={baseline_matrix.shape[1]} | df={freq_resolution:.6g} c/d | bound=±{delta:.6g} c/d | min_sep={min_sep:.6g} c/d")
+    vprint(1, f"[{ts.name}] starting global multisin fit | npts={len(ts.t)} | nmodes={seed_freqs.size} | baseline_cols={baseline_matrix.shape[1]} | df={frequency_label(freq_resolution, FREQUENCY_UNIT)} | bound=±{frequency_label(delta, FREQUENCY_UNIT)} | min_sep={frequency_label(min_sep, FREQUENCY_UNIT)}")
     t0 = time.time()
     nfev_limit = None if GLOBAL_MAX_NFEV is None else int(GLOBAL_MAX_NFEV)
 
@@ -1861,7 +1907,7 @@ def fit_global_multisin(ts: TimeSeries, seed_freqs: np.ndarray, baseline_matrix:
     if collapsed:
         ngroup = sum(len(g) > 1 for g in groups)
         message = (message + f" | merged {ngroup} close-frequency group(s)").strip()
-        vprint(1, f"[{ts.name}] merged {ngroup} close-frequency group(s) with min_sep={min_sep:.6g} c/d")
+        vprint(1, f"[{ts.name}] merged {ngroup} close-frequency group(s) with min_sep={frequency_label(min_sep, FREQUENCY_UNIT)}")
         fit = solve_linear(freqs_keep)
         beta = np.asarray(fit["beta"], dtype=float)
         freqs_best = np.asarray(freqs_keep, dtype=float)
@@ -2133,10 +2179,16 @@ def extract_tess_modes(tess0: TimeSeries) -> tuple[pd.DataFrame, dict, list[dict
         raise ValueError(f"Unknown TESS_GRID_MODE={TESS_GRID_MODE!r}; expected 'full_baseline' or 'longest_chunk'")
     df_grid = (1.0 / Tgrid) / max(TESS_OVERSAMPLE, 1e-8)
     freqs = make_frequency_grid(FMIN, FMAX, df_grid, max_points=TESS_MAX_GRID_POINTS)
-    print(f"[TESS] discovery grid: mode={TESS_GRID_MODE} | npts={len(tess0.t)} | Tfull={Tfull:.3f} d | Tseg={Tseg:.3f} d | Tgrid={Tgrid:.3f} d | nfreq={len(freqs)} | df={np.nanmedian(np.diff(freqs)):.6g} c/d")
+    grid_step = float(np.median(np.diff(freqs))) if len(freqs) > 1 else df_grid
+    print(f"[TESS] discovery grid: mode={TESS_GRID_MODE} | npts={len(tess0.t)} | Tfull={Tfull:.3f} d | Tseg={Tseg:.3f} d | Tgrid={Tgrid:.3f} d | nfreq={len(freqs)} | df={frequency_label(grid_step, FREQUENCY_UNIT)}")
     rows = []
     snapshots = []
-    exclude_half_window = max((1.0 / Tfull) * TESS_DISCOVERY_EXCLUSION_MULT, np.nanmedian(np.diff(freqs)))
+    exclude_half_window = max((1.0 / Tfull) * TESS_DISCOVERY_EXCLUSION_MULT, grid_step)
+    # Keep the previous refinement spacing over the smaller interval
+    # around each sampled maximum.
+    fit_half_width = 2.0 * KFIT / Tfull
+    refine_steps = 1 + int(np.ceil((LOCAL_FIT_STEPS - 1) * min(1.0, grid_step / fit_half_width)))
+    baseline = make_tess_baseline_matrix(tess)
 
     for n in range(1, MAX_TESS_MODES + 1):
         vprint(1, f"[TESS] period search iteration {n}/{MAX_TESS_MODES}")
@@ -2145,24 +2197,38 @@ def extract_tess_modes(tess0: TimeSeries) -> tuple[pd.DataFrame, dict, list[dict
             print(f"[TESS] stopping at iter {n}: no finite periodogram values")
             break
 
-        power_pick = np.asarray(power, dtype=float).copy()
-        if rows:
-            for rr in rows:
-                f_prev = float(rr["f_local"])
-                power_pick[np.abs(freqs - f_prev) < exclude_half_window] = np.nan
-        if not np.isfinite(power_pick).any():
-            print(f"[TESS] stopping at iter {n}: all remaining peaks blocked by exclusion radius {exclude_half_window:.6g} c/d")
+        eligible = np.isfinite(power)
+        for rr in rows:
+            eligible &= np.abs(freqs - rr["f_local"]) >= exclude_half_window
+        if not eligible.any():
+            print(f"[TESS] stopping at iter {n}: all remaining peaks blocked by exclusion radius {frequency_label(exclude_half_window, FREQUENCY_UNIT)}")
             break
 
-        j = int(np.nanargmax(power_pick))
-        f0 = float(freqs[j])
-        fit = fit_frequency_with_design(
-            tess, f0=f0, T=Tfull, kfit=KFIT, fmin=FMIN, fmax=FMAX,
-            baseline_matrix=make_tess_baseline_matrix(tess), n_steps=LOCAL_FIT_STEPS
-        )
-        snr, W = tess_local_snr_from_fit(tess, fit["best_f"], T_noise=Tseg, ks=KS_TESS)
-        if (not np.isfinite(snr)) or (snr < TESS_SNR_STOP):
-            print(f"[TESS] stopping at iter {n}: SNR={snr:.2f} < {TESS_SNR_STOP:.2f}")
+        ranked = rank_tess_peaks(freqs, power, eligible, T_noise=Tseg, ks=KS_TESS)
+        # Allow for the difference between sampling a peak on the discovery
+        # grid and evaluating the fitted frequency on its dedicated local grid.
+        screen_snr = 0.9 * TESS_SNR_STOP
+        fit = None
+        for j, grid_snr in ranked:
+            if grid_snr < screen_snr:
+                break
+            f0 = float(freqs[j])
+            candidate_fit = fit_frequency_with_design(
+                tess, f0=f0, T=Tfull, kfit=KFIT, fmin=FMIN, fmax=FMAX,
+                baseline_matrix=baseline, n_steps=refine_steps,
+                hard_fmin=f0 - grid_step, hard_fmax=f0 + grid_step,
+            )
+            f_fit = candidate_fit["best_f"]
+            if any(abs(f_fit - rr["f_local"]) < exclude_half_window for rr in rows):
+                continue
+            snr, W = tess_local_snr_from_fit(tess, f_fit, T_noise=Tseg, ks=KS_TESS)
+            if np.isfinite(snr) and snr >= TESS_SNR_STOP:
+                fit = candidate_fit
+                break
+            vprint(1, f"[TESS iter {n}] skipped f={frequency_label(f_fit, FREQUENCY_UNIT, '.9g')} | grid SNR={grid_snr:.2f} | fitted SNR={snr:.2f}")
+        if fit is None:
+            best = f"{ranked[0][1]:.2f} at {frequency_label(freqs[ranked[0][0]], FREQUENCY_UNIT, '.9g')}" if ranked else "unavailable"
+            print(f"[TESS] stopping at iter {n}: no candidate passed fitted SNR >= {TESS_SNR_STOP:.2f} (best grid SNR: {best})")
             break
         rows.append({
             "mode": n,
@@ -2184,13 +2250,15 @@ def extract_tess_modes(tess0: TimeSeries) -> tuple[pd.DataFrame, dict, list[dict
             "fit": fit,
         })
         tess = prewhiten(tess, fit["full_model"])
-        print(f"[TESS iter {n}] f={fit['best_f']:.6f} c/d | amp={fit['amp']:.4g} | SNR={snr:.2f}")
+        print(f"[TESS iter {n}] f={frequency_label(fit['best_f'], FREQUENCY_UNIT, '.9g')} | amp={fit['amp']:.4g} | SNR={snr:.2f} | grid SNR={grid_snr:.2f}")
+    else:
+        print(f"[TESS] reached Max TESS modes ({MAX_TESS_MODES}). The residual may contain additional peaks.")
 
     local_df_raw = pd.DataFrame(rows)
     min_sep_global = max((1.0 / Tfull) * MIN_FREQ_SEP_MULT, 1e-8)
     local_df = dedupe_frequency_rows(local_df_raw, "f_local", score_cols=("snr_local", "amp_local", "W_local"), min_sep=min_sep_global)
     if len(local_df_raw) != len(local_df):
-        print(f"[TESS] merged {len(local_df_raw)-len(local_df)} near-duplicate sequential mode(s) before global fit (min_sep={min_sep_global:.6g} c/d)")
+        print(f"[TESS] merged {len(local_df_raw)-len(local_df)} near-duplicate sequential mode(s) before global fit (min_sep={frequency_label(min_sep_global, FREQUENCY_UNIT)})")
     keep_modes = set(pd.to_numeric(local_df.get("mode", pd.Series(dtype=float)), errors="coerce").dropna().astype(int).tolist())
     snapshots = [s for s in snapshots if int(s.get("mode", -1)) in keep_modes]
     vprint(1, f"[TESS] sequential extraction found {len(local_df_raw)} modes; using {len(local_df)} distinct seed mode(s) for global fit")
@@ -2349,7 +2417,7 @@ def search_guided_channel(pol0: TimeSeries, tess_table: pd.DataFrame, tess_freq_
     local_res = max(float(tess_freq_resolution), 1.0 / Tfull_pol)
     search_half_window = POL_SEARCH_WINDOW_MULT * local_res
     df_local = max(min(float(tess_freq_resolution), 1.0 / Tfull_pol) / max(POL_OVERSAMPLE, 1e-8), 1e-8)
-    print(f"[{pol0.name}] guided search: npts={len(pol0.t)} | Tfull={Tfull_pol:.3f} d | template_modes={len(template_df)} | half_window={search_half_window:.6g} c/d | df_local={df_local:.6g} c/d")
+    print(f"[{pol0.name}] guided search: npts={len(pol0.t)} | Tfull={Tfull_pol:.3f} d | template_modes={len(template_df)} | half_window={frequency_label(search_half_window, FREQUENCY_UNIT)} | df_local={frequency_label(df_local, FREQUENCY_UNIT)}")
 
     baseline0 = make_pol_baseline_matrix(pol0, trend_cfg)
     search_rows = []
@@ -2373,10 +2441,10 @@ def search_guided_channel(pol0: TimeSeries, tess_table: pd.DataFrame, tess_freq_
                 "snr_local": np.nan, "W_local": np.nan,
                 "skip_reason": f"below_GUIDED_POL_FMIN({guided_pol_fmin:g})",
             })
-            print(f"[{pol0.name}] skipping TESS mode {i_tr}/{len(template_df)} (mode={mode_n}) at f={f_tess:.6f} c/d < GUIDED_POL_FMIN={guided_pol_fmin:g}")
+            print(f"[{pol0.name}] skipping TESS mode {i_tr}/{len(template_df)} (mode={mode_n}) at f={frequency_label(f_tess, FREQUENCY_UNIT, '.9g')} < GUIDED_POL_FMIN={frequency_label(guided_pol_fmin, FREQUENCY_UNIT)}")
             continue
 
-        print(f"[{pol0.name}] testing TESS mode {i_tr}/{len(template_df)} (mode={mode_n}) near f={f_tess:.6f} c/d")
+        print(f"[{pol0.name}] testing TESS mode {i_tr}/{len(template_df)} (mode={mode_n}) near f={frequency_label(f_tess, FREQUENCY_UNIT, '.9g')}")
         local_freqs = make_local_frequency_grid(
             f_tess, search_half_window, df_local,
             fmin=max(FMIN, guided_pol_fmin if np.isfinite(guided_pol_fmin) else FMIN),
@@ -2500,9 +2568,9 @@ def search_guided_channel(pol0: TimeSeries, tess_table: pd.DataFrame, tess_freq_
 
         if detected:
             pol = prewhiten(pol, fit["full_model"])
-            print(f"[{pol0.name} vs TESS mode {mode_n}] detected f={fit['best_f']:.6f} c/d | amp={fit['amp']:.4g} | SNR={snr:.2f}")
+            print(f"[{pol0.name} vs TESS mode {mode_n}] detected f={frequency_label(fit['best_f'], FREQUENCY_UNIT, '.9g')} | amp={fit['amp']:.4g} | SNR={snr:.2f}")
         elif seed_for_global:
-            print(f"[{pol0.name} vs TESS mode {mode_n}] marginal seed kept for global fit | f={fit['best_f']:.6f} c/d | amp={fit['amp']:.4g} | SNR={snr:.2f} | Δf={freq_offset:.6g}")
+            print(f"[{pol0.name} vs TESS mode {mode_n}] marginal seed kept for global fit | f={frequency_label(fit['best_f'], FREQUENCY_UNIT, '.9g')} | amp={fit['amp']:.4g} | SNR={snr:.2f} | Δf={frequency_label(freq_offset, FREQUENCY_UNIT)}")
         else:
             print(f"[{pol0.name} vs TESS mode {mode_n}] no detection | best local SNR={snr:.2f}")
 
@@ -2519,7 +2587,7 @@ def search_guided_channel(pol0: TimeSeries, tess_table: pd.DataFrame, tess_freq_
         min_sep=min_sep_global
     ) if not accepted_raw.empty else accepted_raw.copy()
     if len(accepted_raw) != len(accepted):
-        print(f"[{pol0.name}] merged {len(accepted_raw)-len(accepted)} near-duplicate guided candidate(s) before global fit (min_sep={min_sep_global:.6g} c/d)")
+        print(f"[{pol0.name}] merged {len(accepted_raw)-len(accepted)} near-duplicate guided candidate(s) before global fit (min_sep={frequency_label(min_sep_global, FREQUENCY_UNIT)})")
     print(f"[{pol0.name}] seeding global fit with {len(accepted)} guided candidate(s)")
 
     global_fit = fit_global_multisin(
@@ -3114,10 +3182,10 @@ def guided_diagnostic_title(pol_name: str, diag: dict) -> str:
     else:
         smooth_text = "off"
     snr_text = f"{float(snr):.2f}" if np.isfinite(snr) else "n/a"
-    offset_text = f"{float(offset):.6g}" if np.isfinite(offset) else "n/a"
+    offset_text = frequency_label(float(offset), FREQUENCY_UNIT) if np.isfinite(offset) else "n/a"
     return (
         f"{pol_name} iteration spectrum | TESS mode {int(diag['tess_mode'])} | status: {status}\n"
-        f"local SNR={snr_text} | |Δf(local−TESS)|={offset_text} c/d | smoothing: {smooth_text}"
+        f"local SNR={snr_text} | |Δf(local−TESS)|={offset_text} | smoothing: {smooth_text}"
     )
 
 def phase_fold(t: np.ndarray, f: float, t_ref: float = 0.0) -> np.ndarray:
@@ -3179,7 +3247,7 @@ def plot_tess_timeseries_and_spectra(tess0: TimeSeries, final_resid: TimeSeries,
             m = int(r["mode"])
             ax.axvline(f, lw=0.8, alpha=0.35, color="0.3")
             ax.text(f, ytop, str(m), rotation=90, va="top", ha="center", fontsize=8)
-    ax.set_xlabel("Frequency [c/d]")
+    format_frequency_axis(ax, FREQUENCY_UNIT)
     ax.set_ylabel("Normalized power + offset")
     ax.set_title("TESS spectra")
     ax.legend(loc="best", fontsize=9)
@@ -3195,7 +3263,7 @@ def plot_tess_timeseries_and_spectra(tess0: TimeSeries, final_resid: TimeSeries,
     if not mode_table.empty:
         for _, r in mode_table.iterrows():
             ax.axvline(float(r["f"]), lw=0.8, alpha=0.35, color="0.3")
-    ax.set_xlabel("Frequency [c/d]")
+    format_frequency_axis(ax, FREQUENCY_UNIT)
     ax.set_ylabel("Power")
     ax.set_title("TESS spectra (log y)")
     ax.legend(loc="best", fontsize=9)
@@ -3208,7 +3276,7 @@ def plot_tess_timeseries_and_spectra(tess0: TimeSeries, final_resid: TimeSeries,
     win = spectral_window(tess0, freqs)
     fig, ax = plt.subplots(figsize=(11, 4.3))
     ax.plot(freqs, win, lw=0.9, color="0.15")
-    ax.set_xlabel("Frequency [c/d]")
+    format_frequency_axis(ax, FREQUENCY_UNIT)
     ax.set_ylabel("Window power")
     ax.set_title("TESS spectral window")
     fig.tight_layout()
@@ -3275,6 +3343,7 @@ def plot_channel_timeseries_and_spectra(tess0: TimeSeries, tess_final_resid: Tim
     ax.set_ylabel("TESS norm. power + offset")
     ax.set_title("TESS spectra")
     ax.legend(loc="best", fontsize=9)
+    format_frequency_axis(ax, FREQUENCY_UNIT, label=False)
 
     if guided_diags:
         for i, gd in enumerate(guided_diags, start=1):
@@ -3304,8 +3373,7 @@ def plot_channel_timeseries_and_spectra(tess0: TimeSeries, tess_final_resid: Tim
                 )
             ax.set_title(guided_diagnostic_title(pol0.name, gd), fontsize=9.5)
             ax.set_ylabel(f"{pol0.name} normalized power")
-            if i == len(guided_diags):
-                ax.set_xlabel("Frequency [c/d]")
+            format_frequency_axis(ax, FREQUENCY_UNIT, label=i == len(guided_diags))
             add_tess_spectrum_background(ax, freqs_tess, Pte_start)
             ax.legend(loc="best", fontsize=8)
     else:
@@ -3314,7 +3382,7 @@ def plot_channel_timeseries_and_spectra(tess0: TimeSeries, tess_final_resid: Tim
         P1 = _norm_spec(Ppo_end)
         ax.plot(freqs_pol, P0, lw=0.9, color=C_START, label=f"{pol0.name} start")
         ax.plot(freqs_pol, P1 + 1.2, lw=0.9, color=C_END, linestyle="--", label=f"{pol0.name} end (offset)")
-        ax.set_xlabel("Frequency [c/d]")
+        format_frequency_axis(ax, FREQUENCY_UNIT)
         ax.set_ylabel(f"{pol0.name} norm. power + offset")
         ax.set_title(f"{pol0.name} spectra")
         add_tess_spectrum_background(ax, freqs_tess, Pte_start)
@@ -3339,6 +3407,7 @@ def plot_channel_timeseries_and_spectra(tess0: TimeSeries, tess_final_resid: Tim
     ax.set_ylabel("TESS norm. power + offset")
     ax.set_title("TESS spectra")
     ax.legend(loc="best", fontsize=9)
+    format_frequency_axis(ax, FREQUENCY_UNIT, label=False)
 
     ax = axes[1]
     P0_full = _norm_spec(Ppo_start_full)
@@ -3349,7 +3418,7 @@ def plot_channel_timeseries_and_spectra(tess0: TimeSeries, tess_final_resid: Tim
         ytop = np.nanmax(P1_full + 1.2)
         for _, r in pol_table.iterrows():
             ax.axvline(float(r["f"]), lw=0.8, alpha=0.35, color="#009E73")
-    ax.set_xlabel("Frequency [c/d]")
+    format_frequency_axis(ax, FREQUENCY_UNIT)
     ax.set_ylabel(f"{pol0.name} norm. power + offset")
     ax.set_title(f"{pol0.name} spectra (full-range, full-baseline grid)")
     add_tess_spectrum_background(ax, freqs_tess, Pte_start)
@@ -3391,7 +3460,7 @@ def plot_channel_timeseries_and_spectra(tess0: TimeSeries, tess_final_resid: Tim
             ax.set_ylabel("Power")
             add_tess_spectrum_background(ax, freqs_tess, Pte_start, log_y=True)
             ax.legend(loc="best", fontsize=8)
-        axes[-1].set_xlabel("Frequency [c/d]")
+            format_frequency_axis(ax, FREQUENCY_UNIT, label=ax is axes[-1])
     else:
         fig, axes = plt.subplots(nrows=2, ncols=1, figsize=(11, 7.5), sharex=False)
         axes[0].semilogy(freqs_tess, np.maximum(Pte_start, 1e-12), lw=0.9, color=C_START, label="tess start")
@@ -3399,11 +3468,12 @@ def plot_channel_timeseries_and_spectra(tess0: TimeSeries, tess_final_resid: Tim
         axes[0].legend(loc="best", fontsize=9)
         axes[0].set_ylabel("TESS power")
         axes[0].set_title("TESS spectra (log y)")
+        format_frequency_axis(axes[0], FREQUENCY_UNIT, label=False)
 
         axes[1].semilogy(freqs_pol, np.maximum(Ppo_start, 1e-12), lw=0.9, color=C_START, label=f"{pol0.name} start")
         axes[1].semilogy(freqs_pol, np.maximum(Ppo_end, 1e-12), lw=0.9, color="#CC79A7", linestyle="--", label=f"{pol0.name} end")
         axes[1].legend(loc="best", fontsize=9)
-        axes[1].set_xlabel("Frequency [c/d]")
+        format_frequency_axis(axes[1], FREQUENCY_UNIT)
         axes[1].set_ylabel(f"{pol0.name} power")
         axes[1].set_title(f"{pol0.name} spectra (log y)")
         add_tess_spectrum_background(axes[1], freqs_tess, Pte_start, log_y=True)
@@ -3422,13 +3492,14 @@ def plot_channel_timeseries_and_spectra(tess0: TimeSeries, tess_final_resid: Tim
     axes[0].set_ylabel("TESS power")
     axes[0].set_title("TESS spectra (log y)")
     axes[0].legend(loc="best", fontsize=9)
+    format_frequency_axis(axes[0], FREQUENCY_UNIT, label=False)
 
     axes[1].semilogy(freqs_pol_full, np.maximum(Ppo_start_full, 1e-12), lw=0.9, color=C_START, label=f"{pol0.name} start")
     axes[1].semilogy(freqs_pol_full, np.maximum(Ppo_end_full, 1e-12), lw=0.9, color="#CC79A7", linestyle="--", label=f"{pol0.name} end")
     if not pol_table.empty:
         for _, r in pol_table.iterrows():
             axes[1].axvline(float(r["f"]), lw=0.8, alpha=0.35, color="#009E73")
-    axes[1].set_xlabel("Frequency [c/d]")
+    format_frequency_axis(axes[1], FREQUENCY_UNIT)
     axes[1].set_ylabel(f"{pol0.name} power")
     axes[1].set_title(f"{pol0.name} spectra (full-range, log y)")
     add_tess_spectrum_background(axes[1], freqs_tess, Pte_start, log_y=True)
@@ -3445,8 +3516,9 @@ def plot_channel_timeseries_and_spectra(tess0: TimeSeries, tess_final_resid: Tim
     axes[0].plot(freqs_tess, win_t, lw=0.9, color="0.2")
     axes[0].set_ylabel("Window power")
     axes[0].set_title("TESS spectral window")
+    format_frequency_axis(axes[0], FREQUENCY_UNIT, label=False)
     axes[1].plot(freqs_pol_full, win_p, lw=0.9, color="0.2")
-    axes[1].set_xlabel("Frequency [c/d]")
+    format_frequency_axis(axes[1], FREQUENCY_UNIT)
     axes[1].set_ylabel("Window power")
     axes[1].set_title(f"{pol0.name} spectral window (full-baseline grid)")
     fig.tight_layout()
@@ -3487,7 +3559,7 @@ def plot_tess_phased_modes(tess_snapshots: list[dict], mode_table: pd.DataFrame,
         ax.set_xlim(0.0, 2.0)
         ax.set_xlabel("Phase")
         ax.set_ylabel("TESS (median-subtracted)")
-        ax.set_title(f"Mode {mode} | TESS | f={float(r['f']):.6f} c/d | amp={float(r['amp']):.4g} | SNR={float(r['snr_local']):.2f}")
+        ax.set_title(f"Mode {mode} | TESS | f={frequency_label(float(r['f']), FREQUENCY_UNIT, '.9g')} | amp={float(r['amp']):.4g} | SNR={float(r['snr_local']):.2f}")
     fig.tight_layout()
     fig.savefig(outdir / prefixed_output_name(file_prefix, "phased_top_modes.png"), dpi=180)
     if show_plots_inline:
@@ -3603,7 +3675,7 @@ def plot_channel_phased_modes(
             )
             ax.set_title(
                 f"Mode {tess_mode} | TESS final global fit | "
-                f"f={frequency_t:.6f} c/d | amp={float(tr['amp']):.4g}"
+                f"f={frequency_label(frequency_t, FREQUENCY_UNIT, '.9g')} | amp={float(tr['amp']):.4g}"
             )
         else:
             tsnap = tess_snap_map.get(tess_mode)
@@ -3693,7 +3765,7 @@ def plot_channel_phased_modes(
             )
             ax.set_title(
                 f"Mode {tess_mode} | {pol0.name} final global fit | "
-                f"f={frequency_p:.6f} c/d | amp={float(pr['amp']):.4g}{relation}"
+                f"f={frequency_label(frequency_p, FREQUENCY_UNIT, '.9g')} | amp={float(pr['amp']):.4g}{relation}"
             )
         else:
             psnap = snap_map.get(tess_mode)
@@ -3875,9 +3947,9 @@ def _run_analysis_impl():
     globals()["FMAX"] = float(effective_fmax)
 
     if np.isfinite(nyq_cpd):
-        print("Requested FMAX =", requested_fmax, "| TESS Nyquist =", f"{nyq_cpd:.6g}", "| effective FMAX =", f"{effective_fmax:.6g}", "| cap_to_nyquist =", TESS_CAP_FMAX_TO_NYQUIST)
+        print("Requested FMAX =", frequency_label(requested_fmax, FREQUENCY_UNIT), "| TESS Nyquist =", frequency_label(nyq_cpd, FREQUENCY_UNIT), "| effective FMAX =", frequency_label(effective_fmax, FREQUENCY_UNIT), "| cap_to_nyquist =", TESS_CAP_FMAX_TO_NYQUIST)
     else:
-        print("Requested FMAX =", requested_fmax, "| TESS Nyquist = unavailable | effective FMAX =", f"{effective_fmax:.6g}", "| cap_to_nyquist =", TESS_CAP_FMAX_TO_NYQUIST)
+        print("Requested FMAX =", frequency_label(requested_fmax, FREQUENCY_UNIT), "| TESS Nyquist = unavailable | effective FMAX =", frequency_label(effective_fmax, FREQUENCY_UNIT), "| cap_to_nyquist =", TESS_CAP_FMAX_TO_NYQUIST)
 
     if USE_POLARIMETRY:
         pol_dict = load_polarimetry_csv(
@@ -3901,6 +3973,7 @@ def _run_analysis_impl():
         json.dumps(
             {
                 "analysis_track": "guided",
+                "frequency_unit": FREQUENCY_UNIT,
                 "tess_input_mode": str(TESS_INPUT_MODE),
                 "frequency_range_cpd": {
                     "minimum": float(FMIN),
@@ -3945,9 +4018,10 @@ def _run_analysis_impl():
     tess_local_df, tess_global_fit, tess_snapshots, tess_final_resid, freqs_tess, Pte_start, Pte_end = extract_tess_modes(tess_dt)
     tess_table = match_global_components_with_local(tess_local_df, tess_global_fit)
     tess_table = attach_fit_uncertainties(tess_dt, tess_global_fit, tess_table, make_tess_baseline_matrix(tess_dt))
-    tess_table.to_csv(tess_outdir / prefixed_output_name(tess_prefix, "peaks_table.csv"), index=False)
+    tess_display = add_frequency_columns(tess_table, FREQUENCY_UNIT, PEAK_FREQUENCY_COLUMNS)
+    tess_display.to_csv(tess_outdir / prefixed_output_name(tess_prefix, "peaks_table.csv"), index=False)
     pd.DataFrame(tess_global_fit["component_rows"]).to_csv(tess_outdir / prefixed_output_name(tess_prefix, "global_components_raw.csv"), index=False)
-    show_table("TESS peaks_table", tess_table)
+    show_table("TESS peaks_table", tess_display)
     plot_tess_timeseries_and_spectra(tess_dt, tess_final_resid, freqs_tess, Pte_start, Pte_end, tess_table,
                                      tess_outdir, show_plots_inline=SHOW_PLOTS_INLINE, file_prefix=tess_prefix)
     plot_tess_phased_modes(tess_snapshots, tess_table, tess_outdir,
@@ -3997,7 +4071,7 @@ def _run_analysis_impl():
         quadrature_prefix = f"{star_safe}_qu"
         quadrature_outdir = analysis_outroot / quadrature_prefix
         quadrature_outdir.mkdir(parents=True, exist_ok=True)
-        quadrature_table.to_csv(
+        add_frequency_columns(quadrature_table, FREQUENCY_UNIT, ("frequency_cpd", "f_tess")).to_csv(
             quadrature_outdir
             / prefixed_output_name(quadrature_prefix, "quadrature_peaks_table.csv"),
             index=False,
@@ -4027,9 +4101,11 @@ def _run_analysis_impl():
         freqs_pol_full = state["freqs_pol_full"]
         Ppo_start_full = state["Ppo_start_full"]
         Ppo_end_full = state["Ppo_end_full"]
-        search_df.to_csv(outdir / prefixed_output_name(channel_prefix, "matched_search_table.csv"), index=False)
+        search_display = add_frequency_columns(search_df, FREQUENCY_UNIT, PEAK_FREQUENCY_COLUMNS)
+        search_display.to_csv(outdir / prefixed_output_name(channel_prefix, "matched_search_table.csv"), index=False)
         final_df = attach_fit_uncertainties(pol_dt[k], global_fit, final_df, make_pol_baseline_matrix(pol_dt[k], trend_cfg))
-        final_df.to_csv(outdir / prefixed_output_name(channel_prefix, "peaks_table.csv"), index=False)
+        final_display = add_frequency_columns(final_df, FREQUENCY_UNIT, PEAK_FREQUENCY_COLUMNS)
+        final_display.to_csv(outdir / prefixed_output_name(channel_prefix, "peaks_table.csv"), index=False)
         pd.DataFrame(global_fit["component_rows"]).to_csv(outdir / prefixed_output_name(channel_prefix, "global_components_raw.csv"), index=False)
         start_full_smoothed, _ = smooth_polarimetry_periodogram(
             freqs_pol_full, Ppo_start_full, max(compute_T_full(pol_dt[k]), 1e-8)
@@ -4053,8 +4129,8 @@ def _run_analysis_impl():
             outdir / prefixed_output_name(channel_prefix, "guided_search_periodogram_diagnostic.csv"),
             index=False,
         )
-        show_table(f"{k} matched_search_table", search_df)
-        show_table(f"{k} peaks_table", final_df)
+        show_table(f"{k} matched_search_table", search_display)
+        show_table(f"{k} peaks_table", final_display)
         plot_channel_timeseries_and_spectra(
             tess_dt, tess_final_resid, tess_table,
             pol_dt[k], pol_final_resid, final_df,
